@@ -135,6 +135,7 @@ app.get('/health', (req, res) => {
       forbiddenCount: requestStats.forbiddenCount,
       forbiddenRate: `${forbiddenRate}%`,
       currentDelay: `${requestStats.delayMs}ms`,
+      nonVideoTimeoutMs: 60000,
       backedOff: shouldBackoff(),
       backoffUntil: requestStats.backoffUntil ? new Date(requestStats.backoffUntil).toISOString() : null
     }
@@ -354,8 +355,14 @@ app.all('/proxy', globalLimiter, async (req, res) => {
     
     // Only add timeout for non-video requests (video streams need to stay open indefinitely)
     if (!isVideoStream) {
-      fetchOptions.signal = AbortSignal.timeout(30000);
-      console.log(`⏱️  30s timeout set for non-video request`);
+      // 60s, not 30s: the node's own portal budget is 45s (PROXY_TIMEOUT_MS). A
+      // 30s cap here aborted ordinary /portal.php calls (handshake / create_link)
+      // mid-flight and returned a 500 "Proxy request failed" that the node read as
+      // portal congestion - holding ALL portal work in quiet mode and leaving its
+      // event cold for minutes. Keeping the relay above the node's own timeout
+      // means the node decides when to give up, not a shorter relay hop.
+      fetchOptions.signal = AbortSignal.timeout(60000);
+      console.log(`⏱️  60s timeout set for non-video request`);
     } else {
       console.log(`♾️  No timeout - video stream can run indefinitely`);
     }

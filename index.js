@@ -51,47 +51,41 @@ function isVideoStreamRequest(url) {
          url.includes('extension=m3u8');
 }
 
-// Rate limiter: Max 30 requests per minute globally
+// Safety ceiling ONLY - never a throttle for normal fleet work.
+//
+// HISTORY (2026-11-29): this used to be `max: 30` per minute GLOBAL across the
+// whole fleet. Eight nodes share this single egress, and 30/min (0.5 req/s) is
+// BELOW even the fleet's ordinary control-plane cadence (health, expiry,
+// discovery, prewarm, plus the per-event learner / exact-feed re-probe loops).
+// The relay therefore started answering every node with
+//   429 {"error":"Too many requests, please slow down"}
+// the moment a busy slate arrived, and after 3 such hits put itself in a 30s
+//   503 {"error":"Service temporarily throttled due to portal rate limiting"}
+// global back-off - a self-inflicted "the portal is rate limiting us" storm
+// that lasted two days, made every node retry harder, and is what pushed the
+// portal into blackholing our egress IP (the real 403s).
+//
+// Real portal pacing is done ON THE NODES (per-process 400ms pacer + the shared
+// portalGate quiet window). The relay must never be the thing that throttles
+// legitimate work, so the ceiling is now high enough to absorb fleet bursts and
+// still catch a true runaway. Override with RELAY_MAX_REQ_PER_MIN.
+const RELAY_MAX_REQ_PER_MIN = Math.max(120, Number(process.env.RELAY_MAX_REQ_PER_MIN) || 900);
 const globalLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 30,
+  max: RELAY_MAX_REQ_PER_MIN,
+  // A streaming request is ONE long-lived call, not a burst - never count it.
+  skip: (req) =>
+    String(req.path || '').startsWith('/stream') ||
+    isVideoStreamRequest(req.originalUrl || ''),
   message: { error: 'Too many requests, please slow down' },
   standardHeaders: true,
   legacyHeaders: false,
 });
 
-// Helper: Random delay between min and max ms
-function randomDelay(min, max) {
-  const delay = Math.floor(Math.random() * (max - min + 1)) + min;
-  return new Promise(resolve => setTimeout(resolve, delay));
-}
-
-// Helper: Check if we should back off due to recent 403s
+// Helper: Check whether the relay is in a short GLOBAL pause. Armed ONLY by a
+// genuine portal 429/503 (real rate limit), never by a per-MAC 403.
 function shouldBackoff() {
-  if (requestStats.backoffUntil && Date.now() < requestStats.backoffUntil) {
-    return true;
-  }
-  return false;
-}
-
-// Helper: Adjust delay based on 403 rate
-function adjustDelay() {
-  const forbiddenRate = requestStats.totalRequests > 0 
-    ? requestStats.forbiddenCount / requestStats.totalRequests 
-    : 0;
-  
-  if (forbiddenRate > 0.3) {
-    // More than 30% 403s - increase delay significantly
-    requestStats.delayMs = Math.min(5000, requestStats.delayMs * 2);
-    console.log(`⚠️  High 403 rate (${(forbiddenRate * 100).toFixed(1)}%) - increasing delay to ${requestStats.delayMs}ms`);
-  } else if (forbiddenRate > 0.1) {
-    // More than 10% 403s - increase delay moderately
-    requestStats.delayMs = Math.min(2000, requestStats.delayMs * 1.5);
-    console.log(`⚠️  Elevated 403 rate (${(forbiddenRate * 100).toFixed(1)}%) - increasing delay to ${requestStats.delayMs}ms`);
-  } else if (forbiddenRate < 0.05 && requestStats.delayMs > 100) {
-    // Less than 5% 403s and we have extra delay - reduce it
-    requestStats.delayMs = Math.max(100, requestStats.delayMs * 0.9);
-  }
+  return !!(requestStats.backoffUntil && Date.now() < requestStats.backoffUntil);
 }
 
 // Helper: Per-MAC rate limiting (max 1 request per 2 seconds per MAC)
@@ -134,6 +128,8 @@ app.get('/health', (req, res) => {
       totalRequests: requestStats.totalRequests,
       forbiddenCount: requestStats.forbiddenCount,
       forbiddenRate: `${forbiddenRate}%`,
+      rateLimitCount: requestStats.rateLimitCount || 0,
+      maxRequestsPerMin: RELAY_MAX_REQ_PER_MIN,
       currentDelay: `${requestStats.delayMs}ms`,
       nonVideoTimeoutMs: 60000,
       backedOff: shouldBackoff(),
@@ -152,11 +148,12 @@ app.get('/stats', (req, res) => {
     stats: requestStats,
     forbiddenRate: `${forbiddenRate}%`,
     activeMacs: macRequestTimes.size,
+    maxRequestsPerMin: RELAY_MAX_REQ_PER_MIN,
     recommendations: {
-      status: forbiddenRate > 10 ? 'warning' : 'healthy',
-      message: forbiddenRate > 10 
-        ? 'High 403 rate detected - consider reducing request frequency'
-        : 'Operating normally'
+      status: (requestStats.rateLimitCount || 0) > 0 ? 'warning' : 'healthy',
+      message: (requestStats.rateLimitCount || 0) > 0
+        ? 'Portal is returning real 429/503 - the fleet should back off'
+        : 'Operating normally (403s are per-MAC auth, not a fleet throttle)'
     }
   });
 });
@@ -239,18 +236,14 @@ app.get('/stream/:token', globalLimiter, async (req, res) => {
     const duration = Date.now() - startTime;
     requestStats.totalRequests++;
     
-    // Handle 403
+    // Handle 403. A portal 403 is almost always a MAC-auth verdict (bad/expired
+    // MAC), not proof that the whole egress IP is throttled. Putting the WHOLE
+    // fleet into back-off over it (the old behaviour) silenced every healthy node
+    // whenever one dead MAC 403'd - a big part of the 11-29 livelock.
     if (response.status === 403) {
       requestStats.forbiddenCount++;
       requestStats.lastForbidden = Date.now();
-      console.error(`❌ 403 Forbidden from portal`);
-      
-      if (requestStats.forbiddenCount >= 3 && 
-          requestStats.totalRequests - requestStats.forbiddenCount < 2) {
-        requestStats.backoffUntil = Date.now() + 30000;
-      }
-      
-      adjustDelay();
+      console.error(`❌ 403 Forbidden from portal (per-MAC auth, not a fleet back-off)`);
       return res.status(403).json({ error: 'Portal access denied' });
     }
     
@@ -375,25 +368,21 @@ app.all('/proxy', globalLimiter, async (req, res) => {
     // Log response status for debugging
     console.log(`📡 Response: ${response.status} ${response.statusText} (${duration}ms)`);
 
-    // Check for 403 and handle it
+    // Classify the upstream answer. A 403 is a MAC-auth verdict (the node's MAC
+    // pool retires that MAC); only a genuine portal 429/503 justifies a short
+    // GLOBAL pause, because every node shares this one egress. The old behaviour
+    // armed a 30s fleet-wide 503 after 3 consecutive 403s AND escalated the delay
+    // on the 403 rate - so one unauthorised MAC could park every healthy node.
     if (response.status === 403) {
       requestStats.forbiddenCount++;
       requestStats.lastForbidden = Date.now();
-      
-      console.error(`❌ 403 Forbidden received (${requestStats.forbiddenCount}/${requestStats.totalRequests})`);
-      
-      // If we get 3 403s in a row, trigger backoff
-      if (requestStats.forbiddenCount >= 3 && 
-          requestStats.totalRequests - requestStats.forbiddenCount < 2) {
-        const backoffDuration = 30000; // 30 seconds
-        requestStats.backoffUntil = Date.now() + backoffDuration;
-        console.error(`🛑 Multiple 403s detected - backing off for ${backoffDuration}ms`);
-      }
-      
-      adjustDelay();
+      console.error(`❌ 403 from portal (per-MAC auth, NOT a fleet back-off) (${requestStats.forbiddenCount}/${requestStats.totalRequests})`);
+    } else if (response.status === 429 || response.status === 503) {
+      requestStats.rateLimitCount = (requestStats.rateLimitCount || 0) + 1;
+      const backoffDuration = 15000; // 15s: real portal rate limit, all nodes pause
+      requestStats.backoffUntil = Date.now() + backoffDuration;
+      console.error(`🛑 Portal ${response.status} (real rate limit) - pausing all nodes ${backoffDuration}ms`);
     } else if (response.status === 200) {
-      console.log(`✅ Success`);
-      
       // Reset backoff on success
       if (requestStats.backoffUntil) {
         requestStats.backoffUntil = null;
@@ -401,11 +390,6 @@ app.all('/proxy', globalLimiter, async (req, res) => {
       }
     } else {
       console.warn(`⚠️  Non-200 status: ${response.status}`);
-    }
-
-    // Every 10 requests, adjust delay based on 403 rate
-    if (requestStats.totalRequests % 10 === 0) {
-      adjustDelay();
     }
 
     // Check content type to determine if we should buffer or stream
